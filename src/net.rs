@@ -2,12 +2,17 @@
 //! from this computer) or through an EchoLink proxy.
 
 use crate::config::Config;
-use crate::proxy::{self, Proxy, Udp};
+use crate::proxy::{self, Listed, Proxy, Udp};
 use anyhow::{Result, bail};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const AUTO_TRIES: usize = 10;
+/// Public proxies timed at once to find the fastest.
+const PROBE: usize = 30;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct ProxyManager {
     /// None picks a Ready proxy from echolink.org's public list.
@@ -97,10 +102,22 @@ impl ProxyManager {
                 let bad = self.bad.lock().unwrap().clone();
                 list.retain(|l| !bad.contains(&format!("{}:{}", l.host, l.port)));
                 proxy::shuffle(&mut list);
-                // Nearby proxies add less audio delay: same state first, then North America.
-                list.sort_by_key(|l| (!same_region(&l.location, &self.region), !looks_north_american(&l.location)));
-                crate::log!("proxy list: {} public proxies ready", list.len());
-                list.into_iter().take(AUTO_TRIES).map(|l| (l.host, l.port, l.location)).collect()
+                // The proxy that answers fastest adds the least audio delay, wherever the station is (outside
+                // North America the order below puts proxies an ocean away first). Shuffled first, so that the
+                // same proxies aren't always the ones timed when many are ready.
+                let fastest = probe(list.iter().take(PROBE).cloned().collect());
+                crate::log!("proxy list: {} public proxies ready, {} answered in time", list.len(), fastest.len());
+                if fastest.is_empty() {
+                    // Nearby proxies add less audio delay: same state first, then North America.
+                    list.sort_by_key(|l| (!same_region(&l.location, &self.region), !looks_north_american(&l.location)));
+                    list.into_iter().take(AUTO_TRIES).map(|l| (l.host, l.port, l.location)).collect()
+                } else {
+                    fastest
+                        .into_iter()
+                        .take(AUTO_TRIES)
+                        .map(|(l, t)| (l.host, l.port, format!("{} ({} ms)", l.location, t.as_millis())))
+                        .collect()
+                }
             }
         };
         let mut errors = Vec::new();
@@ -119,6 +136,37 @@ impl ProxyManager {
         }
         bail!("couldn't connect to an EchoLink proxy: {}", errors.last().map(String::as_str).unwrap_or("none to try"))
     }
+}
+
+/// How long a TCP connection to a proxy takes, or None if it doesn't answer in time.
+fn connect_time(host: &str, port: u16) -> Option<Duration> {
+    let addr: SocketAddr = (host, port).to_socket_addrs().ok()?.find(SocketAddr::is_ipv4)?;
+    let t0 = Instant::now();
+    let s = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT).ok()?;
+    let took = t0.elapsed();
+    drop(s);
+    Some(took)
+}
+
+/// The proxies that answered, fastest first.
+fn by_speed(timed: Vec<(Listed, Option<Duration>)>) -> Vec<(Listed, Duration)> {
+    let mut ok: Vec<(Listed, Duration)> = timed.into_iter().filter_map(|(l, t)| t.map(|t| (l, t))).collect();
+    ok.sort_by_key(|(_, t)| *t);
+    ok
+}
+
+/// Times the proxies all at once (a thread each), so it takes at most PROBE_TIMEOUT.
+fn probe(list: Vec<Listed>) -> Vec<(Listed, Duration)> {
+    let handles: Vec<_> = list
+        .into_iter()
+        .map(|l| {
+            std::thread::spawn(move || {
+                let t = connect_time(&l.host, l.port);
+                (l, t)
+            })
+        })
+        .collect();
+    by_speed(handles.into_iter().filter_map(|h| h.join().ok()).collect())
 }
 
 /// "Huntsville, AL" is in region "AL".
@@ -157,5 +205,22 @@ mod tests {
         assert!(!looks_north_american("Amsterdam, NL, no timeout, no restrictions"));
         assert!(!looks_north_american("EU server, no timeout, no restrictions, permanent links OK"));
         assert!(looks_north_american("Tulsa, OK"));
+    }
+
+    fn listed(host: &str) -> Listed {
+        Listed { host: host.into(), port: 8100, location: String::new() }
+    }
+
+    #[test]
+    fn fastest_first_and_silent_ones_left_out() {
+        let ms = Duration::from_millis;
+        let r = by_speed(vec![
+            (listed("far"), Some(ms(180))),
+            (listed("silent"), None),
+            (listed("near"), Some(ms(25))),
+            (listed("middle"), Some(ms(70))),
+        ]);
+        let order: Vec<&str> = r.iter().map(|(l, _)| l.host.as_str()).collect();
+        assert_eq!(order, ["near", "middle", "far"]);
     }
 }
