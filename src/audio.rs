@@ -146,10 +146,17 @@ fn pick(ranges: Vec<SupportedStreamConfigRange>) -> Result<(StreamConfig, Sample
 }
 
 pub struct Audio {
-    _input: Stream,
-    _output: Stream,
+    _input: Option<Stream>,
+    _output: Option<Stream>,
     pub shared: Arc<Shared>,
     pub description: String,
+}
+
+impl Audio {
+    /// No sound: nothing is heard or sent, but the station still logs in, lists the stations, connects and chats.
+    pub fn none(why: &str) -> Audio {
+        Audio { _input: None, _output: None, shared: Arc::new(Shared::default()), description: format!("none ({why})") }
+    }
 }
 
 /// Open the default microphone and speaker. Captured audio is delivered to
@@ -274,7 +281,7 @@ pub fn open(mic: Sender<Vec<i16>>, transmitting: Arc<AtomicBool>) -> Result<Audi
 
     input.play()?;
     output.play()?;
-    Ok(Audio { _input: input, _output: output, shared, description })
+    Ok(Audio { _input: Some(input), _output: Some(output), shared, description })
 }
 
 #[cfg(test)]

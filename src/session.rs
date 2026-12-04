@@ -195,7 +195,9 @@ impl Session {
         crate::log!("{client} {} starting as {}", env!("CARGO_PKG_VERSION"), cfg.callsign);
         let transmitting = Arc::new(AtomicBool::new(false));
         let (mic_tx, mic_rx) = channel();
-        let audio = audio::open(mic_tx, transmitting.clone())?;
+        // Without a microphone or a speaker (none found, or the sound server not running) the station still
+        // works for the rest; the reason is the first line of the message log.
+        let audio = audio::open(mic_tx, transmitting.clone()).unwrap_or_else(|e| Audio::none(&format!("{e:#}")));
         crate::log!("audio: {}", audio.description);
         let me = qso::Station {
             callsign: cfg.callsign.clone(),
