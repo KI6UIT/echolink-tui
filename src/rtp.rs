@@ -154,9 +154,16 @@ pub fn parse_audio_port(p: &[u8]) -> AudioPort<'_> {
     if p.len() < 7 || &p[1..6] != b"NDATA" {
         return AudioPort::Other;
     }
+    // Text that isn't UTF-8 is Latin-1 / Windows-1252: nodes running on Windows send accented letters that way,
+    // and from_utf8_lossy turned each of them into U+FFFD.
     let text = |from: usize| {
         let end = p.iter().position(|&b| b == 0).unwrap_or(p.len()).max(from);
-        String::from_utf8_lossy(&p[from..end]).replace('\r', "\n").trim_end().to_string()
+        let bytes = &p[from..end];
+        let s = match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => bytes.iter().map(|&b| b as char).collect(),
+        };
+        s.replace('\r', "\n").trim_end().to_string()
     };
     if p[6] == b'\r' {
         AudioPort::Info(text(7))
@@ -180,6 +187,29 @@ pub fn chat(callsign: &str, msg: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latin1_info_and_chat_text() {
+        let mut p = b"oNDATA\rEA1ABC-R\rLe\xf3n, Espa\xf1a".to_vec();
+        p.push(0);
+        match parse_audio_port(&p) {
+            AudioPort::Info(t) => assert_eq!(t, "EA1ABC-R\nLe\u{f3}n, Espa\u{f1}a"),
+            _ => panic!("not info"),
+        }
+        let mut p = b"oNDATAF1ABC>Tr\xe8s bien\r\n".to_vec();
+        p.push(0);
+        match parse_audio_port(&p) {
+            AudioPort::Chat(t) => assert_eq!(t, "F1ABC>Tr\u{e8}s bien"),
+            _ => panic!("not chat"),
+        }
+        // UTF-8 stays as it is
+        let mut p = "oNDATA\rCT1ABC-R\rCoimbra é bonita".as_bytes().to_vec();
+        p.push(0);
+        match parse_audio_port(&p) {
+            AudioPort::Info(t) => assert_eq!(t, "CT1ABC-R\nCoimbra é bonita"),
+            _ => panic!("not info"),
+        }
+    }
 
     #[test]
     fn sdes_round_trip() {
